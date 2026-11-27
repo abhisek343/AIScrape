@@ -21,7 +21,12 @@ function isAuthPath(pathname: string): boolean {
 }
 
 function isPublicPath(pathname: string): boolean {
-  return PUBLIC_EXACT_PATHS.has(pathname) || isAuthPath(pathname);
+  return (
+    PUBLIC_EXACT_PATHS.has(pathname) ||
+    isAuthPath(pathname) ||
+    pathname === '/api/mcp' ||
+    pathname.startsWith('/api/v1/')
+  );
 }
 
 export default clerkMiddleware(async (auth, request) => {

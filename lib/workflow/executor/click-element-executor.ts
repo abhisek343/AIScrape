@@ -1,7 +1,8 @@
 import { ClickElementTask } from '@/lib/workflow/task/click-element';
 import { ExecutionEnvironment } from '@/types/executor';
+import { failExecutor, requirePage } from '@/lib/workflow/executor/executor-helpers';
+import { resolveResilientLocator } from '@/lib/workflow/self-healing';
 
-// Security constants
 const MAX_SELECTOR_LENGTH = 1000;
 const FORBIDDEN_SELECTORS = [
   'script',
@@ -13,35 +14,22 @@ const FORBIDDEN_SELECTORS = [
   'link',
   'style',
   'title',
-  'head'
+  'head',
 ];
 
 function validateSelector(selector: string): { valid: boolean; error?: string } {
   if (!selector || typeof selector !== 'string' || selector.trim().length === 0) {
     return { valid: false, error: 'Selector is required and must be a non-empty string' };
   }
-
   if (selector.length > MAX_SELECTOR_LENGTH) {
     return { valid: false, error: `Selector exceeds maximum length of ${MAX_SELECTOR_LENGTH}` };
   }
-
-  // Check for forbidden selectors that could be dangerous
+  const lower = selector.toLowerCase();
   for (const forbidden of FORBIDDEN_SELECTORS) {
-    if (selector.toLowerCase().includes(forbidden.toLowerCase())) {
+    if (new RegExp(`(^|[\\s>+~,(])${forbidden}([\\s.#\\[:>+~,)]|$)`).test(lower)) {
       return { valid: false, error: `Selector cannot target '${forbidden}' elements` };
     }
   }
-
-  // Basic CSS selector validation
-  try {
-    // Simple validation - check if it looks like a valid CSS selector
-    if (!/^[.#]?[a-zA-Z0-9_-]+(\[[^\]]*\])*(\.[a-zA-Z0-9_-]+)*(\:[a-zA-Z0-9_-]+)*$/.test(selector.trim())) {
-      return { valid: false, error: 'Invalid CSS selector format' };
-    }
-  } catch {
-    return { valid: false, error: 'Invalid selector format' };
-  }
-
   return { valid: true };
 }
 
@@ -50,19 +38,14 @@ export async function ClickElementExecutor(
 ): Promise<boolean> {
   try {
     const selector = environment.getInput('Selector');
-    const page = environment.getPage();
-    
-    if (!page) {
-      environment.log.error('No page found');
-      return false;
-    }
+    const page = requirePage(environment);
+    if (!page) return false;
 
     if (!selector) {
       environment.log.error('input->selector not defined');
       return false;
     }
 
-    // Validate selector
     const validation = validateSelector(selector);
     if (!validation.valid) {
       environment.log.error(`Selector validation failed: ${validation.error}`);
@@ -71,22 +54,17 @@ export async function ClickElementExecutor(
 
     environment.log.info(`Clicking element with selector: ${selector}`);
 
-    // Check if element exists before clicking
-    const elementExists = await page.$(selector);
-    if (!elementExists) {
-      environment.log.error(`Element with selector '${selector}' not found`);
-      return false;
-    }
+    const { locator, effectiveSelector } = await resolveResilientLocator(environment, page, {
+      selector,
+      intent: 'Click target button, link, or interactive control',
+      timeoutMs: 10_000,
+      waitForState: 'visible',
+    });
 
-    // Click with timeout and error handling
-    await page.waitForSelector(selector, { timeout: 10000 });
-    await page.click(selector);
-    
-    environment.log.info('Element clicked successfully');
+    await locator.click({ timeout: 10_000 });
+    environment.log.info(`Element clicked successfully (${effectiveSelector})`);
     return true;
-    
-  } catch (error: any) {
-    environment.log.error(`Click element failed: ${error.message}`);
-    return false;
+  } catch (error: unknown) {
+    return failExecutor(environment, error);
   }
 }

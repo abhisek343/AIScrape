@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { GoogleGenAI, HarmBlockThreshold, HarmCategory } from '@google/genai';
+import { generateText } from 'ai';
 import { auth } from '@clerk/nextjs/server';
 import prisma from '@/lib/prisma';
+import { getPlatformDefaultModel } from '@/lib/ai/provider-factory';
 
 // Import workflow and credential actions
 import { getWorkflowsForUser } from '@/actions/workflows/get-workflows-for-user';
@@ -23,15 +24,10 @@ import {
 import { extractAutomationSpec } from '@/lib/chat/automation-response';
 import { waitForExecutionAndSummarize } from '@/lib/chat/execution-summary';
 
-// Initialize Google Generative AI
-if (!process.env.GOOGLE_API_KEY) {
-  console.error("FATAL: GOOGLE_API_KEY is not set in .env. Chatbot API cannot initialize.");
-}
-
-const genAI = new GoogleGenAI({ apiKey: process.env.GOOGLE_API_KEY || "" });
-const CHAT_MODEL = process.env.GEMINI_CHAT_MODEL || 'gemini-3.8-flash';
+const CHAT_MODEL_OVERRIDE = process.env.GEMINI_CHAT_MODEL || process.env.AI_DEFAULT_MODEL;
 export async function POST(req: NextRequest) {
-  if (!process.env.GOOGLE_API_KEY) {
+  const resolvedModel = getPlatformDefaultModel(CHAT_MODEL_OVERRIDE);
+  if (!resolvedModel) {
     console.error('Chatbot API called, but GOOGLE_API_KEY is missing.');
     return new NextResponse('Server configuration error: Chatbot is not configured.', { status: 500 });
   }
@@ -112,19 +108,11 @@ export async function POST(req: NextRequest) {
 
     const boundedHistory = buildBoundedHistory(messages.slice(0, -1));
 
-    const response = await genAI.models.generateContent({
-      model: CHAT_MODEL,
-      contents: `${boundedHistory ? `Conversation history:\n${boundedHistory}\n\n` : ''}User: ${message}`,
-      config: {
-        systemInstruction: finalSystemPrompt,
-        maxOutputTokens: 2048,
-        safetySettings: [
-          { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE },
-          { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE },
-          { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE },
-          { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE },
-        ],
-      },
+    const response = await generateText({
+      model: resolvedModel.model,
+      system: finalSystemPrompt,
+      prompt: `${boundedHistory ? `Conversation history:\n${boundedHistory}\n\n` : ''}User: ${message}`,
+      maxOutputTokens: 2048,
     });
 
     let text = response.text || '';

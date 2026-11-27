@@ -13,14 +13,9 @@ export async function SetUserAgentExecutor(
     }
     const page = requirePage(environment);
     if (!page) return false;
-    await page.setUserAgent(userAgent);
+    await page.setExtraHTTPHeaders({ 'User-Agent': userAgent });
     return true;
   } catch (error: unknown) {
     return failExecutor(environment, error);
   }
 }
-
-
-
-
-

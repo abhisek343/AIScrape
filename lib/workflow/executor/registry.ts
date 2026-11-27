@@ -34,6 +34,9 @@ import { DisplayDataExecutor } from '@/lib/workflow/executor/display-data-execut
 import { StoreDataExecutor } from '@/lib/workflow/executor/store-data-executor';
 import { RetrieveDataExecutor } from '@/lib/workflow/executor/retrieve-data-executor';
 import { GenerateRandomNumberExecutor } from '@/lib/workflow/executor/generate-random-number-executor';
+import { PageToMarkdownExecutor } from '@/lib/workflow/executor/page-to-markdown-executor';
+import { A11ySnapshotExecutor } from '@/lib/workflow/executor/a11y-snapshot-executor';
+import { AiBrowserAgentExecutor } from '@/lib/workflow/executor/ai-browser-agent-executor';
 
 type ExecuterFn<T extends WorkflowTask> = (environment: ExecutionEnvironment<T>) => Promise<boolean>;
 
@@ -74,4 +77,7 @@ export const ExecutorRegistry: RegistryType = {
   STORE_DATA: StoreDataExecutor,
   RETRIEVE_DATA: RetrieveDataExecutor,
   GENERATE_RANDOM_NUMBER: GenerateRandomNumberExecutor,
+  PAGE_TO_MARKDOWN: PageToMarkdownExecutor,
+  A11Y_SNAPSHOT: A11ySnapshotExecutor,
+  AI_BROWSER_AGENT: AiBrowserAgentExecutor,
 };

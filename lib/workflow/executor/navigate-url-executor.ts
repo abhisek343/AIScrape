@@ -42,7 +42,7 @@ export async function NavigateUrlExecutor(environment: ExecutionEnvironment<type
       return false;
     }
 
-    await page.goto(url);
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
     const finalUrl = new URL(page.url());
     if (finalUrl.hostname.toLowerCase() !== requested.hostname.toLowerCase()) {
       environment.log.error('Redirected to a different hostname; navigation rejected');

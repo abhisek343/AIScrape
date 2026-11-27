@@ -31,7 +31,9 @@ model Workflow {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  executions WorkflowExecution[]
+  executions    WorkflowExecution[]
+  selectorCache WorkflowSelectorCache[]
+  versions      WorkflowVersion[]
 
   // User cannot have two workflows with the same name
   @@unique([name, userId])
@@ -49,8 +51,18 @@ model WorkflowExecution {
   startedAt   DateTime?
   completedAt DateTime?
   definition  String    @default("{}")
+  inputs      String?
 
   creditsConsumed Int @default(0)
+
+  // Chaos Lab v2 snapshot & active fault-injection configuration
+  chaosSnapshot         String?
+  chaosScore            Int?
+  chaosPredictedSuccess Float?
+  chaosP95DurationMs    Int?
+  chaosFingerprint      String?
+  chaosGeneratedAt      DateTime?
+  chaosFaultConfig      String?
 
   phases ExecutionPhase[]
 
@@ -73,6 +85,10 @@ model ExecutionPhase {
   outputs     String?
 
   creditsConsumed Int?
+
+  // Self-healing metadata JSON & compact JPEG thumbnail for visual filmstrip
+  healMetadata String?
+  screenshot   String?
 
   workflowExecutionId String
   execution           WorkflowExecution @relation(fields: [workflowExecutionId], references: [id], onDelete: Cascade)
@@ -151,4 +167,52 @@ model WorkflowData {
 
   @@unique([userId, storageKey])
   @@index([userId, expiresAt]) // For efficient cleanup queries
+}
+
+model WorkflowSelectorCache {
+  id               String   @id @default(cuid())
+  workflowId       String
+  userId           String
+  nodeId           String
+  originalSelector String
+  healedSelector   String
+  confidence       Float
+  reasoning        String?
+  hitCount         Int      @default(0)
+  lastHealedAt     DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  workflow Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+
+  @@unique([workflowId, nodeId, originalSelector])
+  @@index([userId, workflowId])
+}
+
+model ApiKey {
+  id         String    @id @default(cuid())
+  userId     String
+  name       String
+  keyPrefix  String
+  keyHash    String    @unique
+  scopes     String    @default("workflows:run,mcp:use")
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId, revokedAt])
+}
+
+model WorkflowVersion {
+  id         String   @id @default(cuid())
+  workflowId String
+  userId     String
+  version    Int
+  definition String
+  changeNote String?
+  createdAt  DateTime @default(now())
+
+  workflow Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+
+  @@unique([workflowId, version])
+  @@index([workflowId, createdAt])
 }

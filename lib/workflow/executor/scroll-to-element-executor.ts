@@ -1,6 +1,7 @@
 import { ScrollToElementTask } from '@/lib/workflow/task/scroll-to-element';
 import { ExecutionEnvironment } from '@/types/executor';
 import { failExecutor, requirePage } from '@/lib/workflow/executor/executor-helpers';
+import { resolveResilientLocator } from '@/lib/workflow/self-healing';
 
 export async function ScrollToElementExecutor(
   environment: ExecutionEnvironment<typeof ScrollToElementTask>
@@ -15,15 +16,14 @@ export async function ScrollToElementExecutor(
     const page = requirePage(environment);
     if (!page) return false;
 
-    await page.evaluate((selector) => {
-      const element = document.querySelector(selector);
-      if (!element) {
-        throw new Error('Element not found');
-      }
-      const top = element.getBoundingClientRect().top + window.scrollY;
-      window.scrollTo({ top });
-    }, selector);
+    const { locator } = await resolveResilientLocator(environment, page, {
+      selector,
+      intent: 'Scroll target element into view',
+      timeoutMs: 10_000,
+      waitForState: 'attached',
+    });
 
+    await locator.scrollIntoViewIfNeeded({ timeout: 10_000 });
     return true;
   } catch (error: unknown) {
     return failExecutor(environment, error);

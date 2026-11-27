@@ -48,15 +48,32 @@ export async function publishWorkflow({ id, flowDefinition }: { id: string; flow
 
   const creditsCost = calculateWorkflowCost(flow.nodes);
 
-  await prisma.workflow.update({
-    where: { id, userId },
-    data: {
-      definition: flowDefinition,
-      executionPlan: JSON.stringify(result.executionPlan),
-      creditsCost,
-      status: WorkflowStatus.PUBLISHED,
-    },
+  const latestVersion = await prisma.workflowVersion.findFirst({
+    where: { workflowId: id, userId },
+    orderBy: { version: 'desc' },
+    select: { version: true },
   });
+
+  await prisma.$transaction([
+    prisma.workflow.update({
+      where: { id, userId },
+      data: {
+        definition: flowDefinition,
+        executionPlan: JSON.stringify(result.executionPlan),
+        creditsCost,
+        status: WorkflowStatus.PUBLISHED,
+      },
+    }),
+    prisma.workflowVersion.create({
+      data: {
+        workflowId: id,
+        userId,
+        version: (latestVersion?.version ?? 0) + 1,
+        definition: flowDefinition,
+        changeNote: 'Published workflow version',
+      },
+    }),
+  ]);
 
   revalidatePath(`/workflow/editor/${id}`);
 }

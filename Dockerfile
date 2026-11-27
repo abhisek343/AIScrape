@@ -1,5 +1,5 @@
 
-FROM node:20-alpine AS base
+FROM node:24-bookworm-slim AS base
 
 # Install dependencies only when needed
 FROM base AS deps
@@ -9,6 +9,7 @@ COPY package.json package-lock.json* ./
 # available in the dependency layer before npm ci executes.
 COPY prisma ./prisma
 # Install dependencies (incorporating sharp handling for Next.js image optimization if needed)
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN npm ci
 
 # Rebuild the source code only when needed
@@ -32,20 +33,11 @@ WORKDIR /app
 
 ENV NODE_ENV production
 ENV NEXT_TELEMETRY_DISABLED 1
-ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD true
-ENV PUPPETEER_EXECUTABLE_PATH /usr/bin/chromium-browser
+ENV PLAYWRIGHT_BROWSERS_PATH /ms-playwright
 
-# Install Chromium for Puppeteer in the runner
-RUN apk add --no-cache \
-      chromium \
-      nss \
-      openssl \
-      freetype \
-      harfbuzz \
-      ca-certificates \
-      ttf-freefont
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 
-RUN addgroup -S -g 1001 nodejs && adduser -S -u 1001 -G nodejs nextjs
+RUN groupadd --system --gid 1001 nodejs && useradd --system --uid 1001 --gid nodejs nextjs
 
 COPY --from=builder /app/public ./public
 
@@ -54,9 +46,6 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
 # Copy worker script and necessary libs for the worker process (if running as worker)
-# Note: standalone build mostly includes what's needed for the server. 
-# For the worker.ts, we need original source or a separate build step. 
-# Simplest approach for hybrid repo: Copy necessary sources for worker execution via tsx/node
 COPY --from=builder --chown=nextjs:nodejs /app/worker.ts ./worker.ts
 COPY --from=builder --chown=nextjs:nodejs /app/lib ./lib
 COPY --from=builder --chown=nextjs:nodejs /app/types ./types
@@ -65,6 +54,9 @@ COPY --from=builder --chown=nextjs:nodejs /app/prisma ./prisma
 COPY --from=builder --chown=nextjs:nodejs /app/tsconfig.json ./tsconfig.json
 COPY --from=builder --chown=nextjs:nodejs /app/node_modules ./node_modules
 COPY --from=builder --chown=nextjs:nodejs /app/package.json ./package.json
+
+# Install Playwright Chromium browser and OS dependencies
+RUN npx playwright install --with-deps chromium && chown -R nextjs:nodejs /ms-playwright
 
 USER nextjs
 

@@ -1,6 +1,6 @@
 import { revalidatePath } from 'next/cache';
 import { ExecutionPhase } from '@prisma/client';
-import { Browser, Page } from 'puppeteer';
+import type { Browser, BrowserContext, Page } from 'playwright';
 import { Edge } from '@xyflow/react';
 
 import prisma from '@/lib/prisma';
@@ -10,9 +10,16 @@ import { createLogCollector } from '@/lib/log';
 import { safeJsonParse, validateJsonSchema } from '@/lib/safe-json';
 import { ExecutionPhaseStatus, WorkflowExecutionStatus } from '@/types/workflow';
 import { AppNode } from '@/types/appnode';
-import { Environment, ExecutionEnvironment } from '@/types/executor';
+import { ChaosFaultConfig, Environment, ExecutionEnvironment, HealEventMetadata } from '@/types/executor';
 import { TaskParamType } from '@/types/task';
 import { LogCollector } from '@/types/log';
+import { publishExecutionEvent } from '@/lib/queue/execution-events';
+import {
+  buildChaosReportFromDefinition,
+  persistChaosSnapshotForExecution,
+} from '@/lib/workflow/chaos-lab-storage';
+
+const MAX_THUMBNAIL_BYTES = 75_000;
 
 export async function executeWorkflow(executionId: string, nextRunAt?: Date) {
   const execution = await prisma.workflowExecution.findUnique({
@@ -27,24 +34,22 @@ export async function executeWorkflow(executionId: string, nextRunAt?: Date) {
     throw new Error('execution not found');
   }
 
-  // Safely parse workflow definition
   const definitionParseResult = safeJsonParse(execution.definition, {
-    maxSize: 5 * 1024 * 1024, // 5MB limit for workflow definitions
-    maxDepth: 50
+    maxSize: 5 * 1024 * 1024,
+    maxDepth: 50,
   });
 
   if (!definitionParseResult.success) {
     throw new Error(`Failed to parse workflow definition: ${definitionParseResult.error}`);
   }
 
-  // Validate workflow definition structure
   const definitionValidation = validateJsonSchema(definitionParseResult.data, {
     type: 'object',
     required: ['edges'],
     properties: {
       edges: { type: 'array' },
-      nodes: { type: 'array' }
-    }
+      nodes: { type: 'array' },
+    },
   });
 
   if (!definitionValidation.valid) {
@@ -53,9 +58,47 @@ export async function executeWorkflow(executionId: string, nextRunAt?: Date) {
 
   const edges = definitionParseResult.data.edges as Edge[];
 
-  const environment: Environment = { phases: {}, userId: execution.userId, executionId };
+  let chaosConfig: ChaosFaultConfig | undefined;
+  if (execution.chaosFaultConfig) {
+    const parsedChaos = safeJsonParse<ChaosFaultConfig>(execution.chaosFaultConfig, {
+      maxSize: 16_384,
+      maxDepth: 5,
+    });
+    if (parsedChaos.success && parsedChaos.data && typeof parsedChaos.data === 'object') {
+      chaosConfig = parsedChaos.data;
+    }
+  }
+
+  let runtimeInputOverrides: Record<string, string> = {};
+  if (execution.inputs) {
+    const parsedInputs = safeJsonParse<Record<string, unknown>>(execution.inputs, {
+      maxSize: 256_000,
+      maxDepth: 10,
+    });
+    if (parsedInputs.success && parsedInputs.data && typeof parsedInputs.data === 'object') {
+      runtimeInputOverrides = Object.fromEntries(
+        Object.entries(parsedInputs.data)
+          .filter(([, v]) => v !== undefined && v !== null)
+          .map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]),
+      );
+    }
+  }
+
+  const environment: Environment = {
+    phases: {},
+    userId: execution.userId,
+    workflowId: execution.workflowId,
+    executionId,
+    chaosConfig,
+    healEvents: {},
+  };
 
   try {
+    const chaosReport = buildChaosReportFromDefinition(execution.definition, 180);
+    if (chaosReport) {
+      await persistChaosSnapshotForExecution(execution.id, chaosReport);
+    }
+
     await initializeWorkflowExecution(execution.id, execution.workflowId, nextRunAt);
     await initializePhaseStatuses(execution);
 
@@ -90,14 +133,11 @@ export async function executeWorkflow(executionId: string, nextRunAt?: Date) {
         break;
       }
 
-      // Browser tasks share one mutable Page/Browser in the current execution
-      // environment. Serialize those phases until branch-local browser contexts
-      // are introduced; Promise.all on a shared Page is nondeterministic.
       const mustSerialize = phasesInGroup.some(phaseUsesSharedBrowser);
 
       if (mustSerialize) {
         for (const phase of phasesInGroup) {
-          const result = await executeWorkflowPhase(phase, environment, edges, execution.userId);
+          const result = await executeWorkflowPhase(phase, environment, edges, execution.userId, runtimeInputOverrides);
           creditsConsumed += result.creditsConsumed;
           if (!result.success) {
             executionFailed = true;
@@ -107,7 +147,9 @@ export async function executeWorkflow(executionId: string, nextRunAt?: Date) {
         if (executionFailed) break;
       } else {
         const phaseExecutions = await Promise.all(
-          phasesInGroup.map((phase) => executeWorkflowPhase(phase, environment, edges, execution.userId))
+          phasesInGroup.map((phase) =>
+            executeWorkflowPhase(phase, environment, edges, execution.userId, runtimeInputOverrides)
+          )
         );
 
         creditsConsumed += phaseExecutions.reduce((acc, result) => acc + result.creditsConsumed, 0);
@@ -159,9 +201,7 @@ function phaseUsesSharedBrowser(phase: ExecutionPhase): boolean {
 
 async function initializeWorkflowExecution(executionId: string, workflowId: string, nextRunAt?: Date) {
   const now = new Date();
-  
-  // Use a transaction to ensure both updates succeed or fail together
-  // This maintains consistency between execution and workflow status
+
   await prisma.$transaction([
     prisma.workflowExecution.update({
       where: { id: executionId },
@@ -181,14 +221,17 @@ async function initializeWorkflowExecution(executionId: string, workflowId: stri
       },
     }),
   ]);
+
+  await publishExecutionEvent(executionId, {
+    type: 'execution:started',
+    executionId,
+    status: WorkflowExecutionStatus.RUNNING,
+    startedAt: now.toISOString(),
+  });
 }
 
-// This function is now a no-op since phases are created with PENDING status directly
-// Keeping it for backward compatibility and in case future logic needs to reset phase statuses
-async function initializePhaseStatuses(_execution: any) {
-  // Phases are now created with PENDING status in run-workflow.ts and execute/route.ts
-  // This eliminates the wasteful CREATED -> PENDING transition
-  // No database operation needed
+async function initializePhaseStatuses(_execution: unknown) {
+  // Phases are created with PENDING status directly.
 }
 
 async function finalizeWorkflowExecution(
@@ -201,10 +244,7 @@ async function finalizeWorkflowExecution(
   const now = new Date();
 
   try {
-    // Use a transaction to ensure both execution and workflow status are updated atomically
-    // This prevents the invariant violation where execution shows COMPLETED but workflow shows RUNNING
     await prisma.$transaction([
-      // Update execution status
       prisma.workflowExecution.update({
         where: { id: executionId },
         data: {
@@ -213,11 +253,10 @@ async function finalizeWorkflowExecution(
           creditsConsumed,
         },
       }),
-      // Update workflow status - only if this is still the most recent execution
       prisma.workflow.updateMany({
         where: {
           id: workflowId,
-          lastRunId: executionId, // Only update if no newer execution has started
+          lastRunId: executionId,
         },
         data: {
           lastRunStatus: finalStatus,
@@ -226,50 +265,81 @@ async function finalizeWorkflowExecution(
       }),
     ]);
 
-    // Check if the workflow was updated (if not, a newer execution has taken over)
-    const updatedWorkflow = await prisma.workflow.findUnique({
-      where: { id: workflowId },
-      select: { lastRunId: true, lastRunStatus: true }
+    await publishExecutionEvent(executionId, {
+      type: 'execution:completed',
+      executionId,
+      status: finalStatus,
+      completedAt: now.toISOString(),
+      creditsConsumed,
     });
-
-    if (updatedWorkflow?.lastRunId !== executionId) {
-      console.info(`Workflow ${workflowId} has newer execution ${updatedWorkflow?.lastRunId}, status update for ${executionId} was skipped`);
-    }
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error(`Critical error in finalizeWorkflowExecution for ${executionId}:`, error);
-    throw error; // Re-throw critical errors
+    throw error;
   }
 }
 
-async function executeWorkflowPhase(phase: ExecutionPhase, environment: Environment, edges: Edge[], userId: string) {
-  const logCollector = createLogCollector();
+async function captureCompactThumbnail(page: Page | undefined): Promise<string | null> {
+  if (!page) return null;
+  try {
+    if (page.isClosed()) return null;
+    const buffer = await page.screenshot({
+      type: 'jpeg',
+      quality: 40,
+      fullPage: false,
+      timeout: 4_000,
+    });
+    if (buffer.byteLength > MAX_THUMBNAIL_BYTES) {
+      return null;
+    }
+    return `data:image/jpeg;base64,${buffer.toString('base64')}`;
+  } catch {
+    return null;
+  }
+}
+
+async function executeWorkflowPhase(
+  phase: ExecutionPhase,
+  environment: Environment,
+  edges: Edge[],
+  userId: string,
+  runtimeInputOverrides: Record<string, string>,
+) {
+  const executionId = environment.executionId;
+  const logCollector = createLogCollector((log) => {
+    void publishExecutionEvent(executionId, {
+      type: 'phase:log',
+      executionId: executionId || '',
+      phaseId: phase.id,
+      level: log.level,
+      message: log.message,
+      timestamp: log.timestamp.toISOString(),
+    });
+  });
   const startedAt = new Date();
 
-  // Safely parse phase node
   const nodeParseResult = safeJsonParse(phase.node, {
-    maxSize: 1024 * 1024, // 1MB limit for individual nodes
-    maxDepth: 10
+    maxSize: 1024 * 1024,
+    maxDepth: 10,
   });
 
   if (!nodeParseResult.success) {
     logCollector.error(`Failed to parse phase node: ${nodeParseResult.error}`);
-    await finalizePhase(phase.id, false, {}, logCollector, 0);
+    await finalizePhase(phase.id, executionId, false, {}, logCollector, 0);
     return { success: false, creditsConsumed: 0 };
   }
 
-  // Validate node structure
   const nodeValidation = validateJsonSchema(nodeParseResult.data, {
     type: 'object',
     required: ['id', 'data'],
     properties: {
       id: { type: 'string' },
-      data: { type: 'object' }
-    }
+      data: { type: 'object' },
+    },
   });
 
   if (!nodeValidation.valid) {
     logCollector.error(`Invalid node structure: ${nodeValidation.error}`);
-    await finalizePhase(phase.id, false, {}, logCollector, 0);
+    await finalizePhase(phase.id, executionId, false, {}, logCollector, 0);
     return { success: false, creditsConsumed: 0 };
   }
 
@@ -291,9 +361,8 @@ async function executeWorkflowPhase(phase: ExecutionPhase, environment: Environm
     };
   }
 
-  setupEnvironmentForPhase(node, environment, edges);
+  setupEnvironmentForPhase(node, environment, edges, runtimeInputOverrides);
 
-  // Update phase status
   await prisma.executionPhase.update({
     where: { id: phase.id },
     data: {
@@ -303,46 +372,75 @@ async function executeWorkflowPhase(phase: ExecutionPhase, environment: Environm
     },
   });
 
+  await publishExecutionEvent(executionId, {
+    type: 'phase:started',
+    executionId: executionId || '',
+    phaseId: phase.id,
+    name: phase.name,
+    number: phase.number,
+    startedAt: startedAt.toISOString(),
+  });
+
   const taskDefinition = TaskRegistry[node.data.type];
   if (!taskDefinition) {
     logCollector.error(`Unknown task type: ${node.data.type}`);
-    await finalizePhase(phase.id, false, {}, logCollector, 0);
+    await finalizePhase(phase.id, executionId, false, {}, logCollector, 0);
     return { success: false, creditsConsumed: 0 };
   }
 
   const creditsRequired = taskDefinition.credits ?? 0;
 
-  // Free nodes do not need a balance record or a database charge.
-  let success = creditsRequired === 0 || await chargePhaseCredits(phase.id, userId, creditsRequired, logCollector);
+  let success = creditsRequired === 0 || (await chargePhaseCredits(phase.id, userId, creditsRequired, logCollector));
   const creditsConsumed = success ? creditsRequired : 0;
 
   if (success) {
-    // We can execute the phase if the credits are sufficient
     success = await executePhase(phase, node, environment, logCollector);
   }
 
+  // Capture a compact visual filmstrip frame for browser-context phases
+  let screenshot: string | null = null;
+  if (phaseUsesSharedBrowser(phase) && environment.page) {
+    screenshot = await captureCompactThumbnail(environment.page);
+    if (screenshot) {
+      await publishExecutionEvent(executionId, {
+        type: 'phase:screenshot',
+        executionId: executionId || '',
+        phaseId: phase.id,
+        name: phase.name,
+        screenshot,
+      });
+    }
+  }
+
+  const healMetadata = environment.healEvents?.[node.id] ?? null;
   const outputs = environment.phases[node.id].outputs;
-  await finalizePhase(phase.id, success, outputs, logCollector, creditsConsumed);
+  await finalizePhase(phase.id, executionId, success, outputs, logCollector, creditsConsumed, healMetadata, screenshot);
 
   return { success, creditsConsumed };
 }
 
 async function finalizePhase(
   phaseId: string,
+  executionId: string | undefined,
   success: boolean,
-  outputs: any,
+  outputs: Record<string, string>,
   logCollector: LogCollector,
-  creditsConsumed: number
+  creditsConsumed: number,
+  healMetadata?: HealEventMetadata | null,
+  screenshot?: string | null,
 ) {
   const finalStatus = success ? ExecutionPhaseStatus.COMPLETED : ExecutionPhaseStatus.FAILED;
+  const completedAt = new Date();
 
   await prisma.executionPhase.update({
     where: { id: phaseId },
     data: {
       status: finalStatus,
-      completedAt: new Date(),
+      completedAt,
       outputs: JSON.stringify(outputs),
       creditsConsumed,
+      ...(healMetadata ? { healMetadata: JSON.stringify(healMetadata) } : {}),
+      ...(screenshot ? { screenshot } : {}),
       logs: {
         createMany: {
           data: logCollector.getAll().map((log) => ({
@@ -353,6 +451,15 @@ async function finalizePhase(
         },
       },
     },
+  });
+
+  await publishExecutionEvent(executionId, {
+    type: 'phase:completed',
+    executionId: executionId || '',
+    phaseId,
+    status: finalStatus,
+    completedAt: completedAt.toISOString(),
+    creditsConsumed,
   });
 }
 
@@ -368,12 +475,22 @@ async function executePhase(
     return false;
   }
 
-  const executionEnvironment: ExecutionEnvironment<any> = createExecutionEnvironment(node, environment, logCollector, phase.id);
+  const executionEnvironment: ExecutionEnvironment<any> = createExecutionEnvironment(
+    node,
+    environment,
+    logCollector,
+    phase.id
+  );
 
   return await runFn(executionEnvironment);
 }
 
-function setupEnvironmentForPhase(node: AppNode, environment: Environment, edges: Edge[]) {
+function setupEnvironmentForPhase(
+  node: AppNode,
+  environment: Environment,
+  edges: Edge[],
+  runtimeInputOverrides: Record<string, string>,
+) {
   environment.phases[node.id] = { inputs: {}, outputs: {} };
 
   const taskDef = TaskRegistry[node.data.type];
@@ -381,9 +498,19 @@ function setupEnvironmentForPhase(node: AppNode, environment: Environment, edges
     console.error('Unknown node type in setupEnvironmentForPhase:', node.data.type);
     return;
   }
+
   const inputs = taskDef.inputs;
   for (const input of inputs) {
     if (input.type === TaskParamType.BROWSER_INSTANCE) continue;
+
+    // Allow MCP / Public API runtime input overrides (keyed by `${node.id}.${input.name}` or `input.name` on entry points)
+    const scopedOverride = runtimeInputOverrides[`${node.id}.${input.name}`];
+    const directOverride = taskDef.isEntryPoint ? runtimeInputOverrides[input.name] : undefined;
+    const overrideValue = scopedOverride ?? directOverride;
+    if (overrideValue !== undefined && overrideValue !== '') {
+      environment.phases[node.id].inputs[input.name] = overrideValue;
+      continue;
+    }
 
     const inputValue = node.data.inputs[input.name];
     if (inputValue !== undefined && inputValue !== null && inputValue !== '') {
@@ -391,25 +518,17 @@ function setupEnvironmentForPhase(node: AppNode, environment: Environment, edges
       continue;
     }
 
-    // Get input value from outputs in the environment
     const connectedEdge = edges.find((edge) => edge.target === node.id && edge.targetHandle === input.name);
-
     if (!connectedEdge) {
-      console.error('Missing edge for input', input.name, 'node id:', node.id);
       continue;
     }
-
-    // Validate sourceHandle exists before using it
     if (!connectedEdge.sourceHandle) {
-      console.error('Edge missing source handle:', connectedEdge.id || `${connectedEdge.source}->${connectedEdge.target}`);
       continue;
     }
 
     const sourcePhase = environment.phases[connectedEdge.source];
     const outputValue = sourcePhase?.outputs?.[connectedEdge.sourceHandle];
     if (outputValue === undefined || outputValue === null) {
-      // Source not executed yet or no output produced
-      console.error('Missing output for connected edge', connectedEdge.id || `${connectedEdge.source}->${connectedEdge.target}`);
       continue;
     }
 
@@ -441,14 +560,34 @@ function createExecutionEnvironment(
     },
 
     getBrowser: () => environment.browser,
-    setBrowser: (browser: Browser) => (environment.browser = browser),
+    setBrowser: (browser: Browser) => {
+      environment.browser = browser;
+    },
+
+    getContext: () => environment.context,
+    setContext: (context: BrowserContext) => {
+      environment.context = context;
+    },
+
+    setIsRemoteBrowser: (isRemote: boolean) => {
+      environment.isRemoteBrowser = isRemote;
+    },
 
     getPage: () => environment.page,
-    setPage: (page: Page) => (environment.page = page),
+    setPage: (page: Page) => {
+      environment.page = page;
+    },
 
     getUserId: () => environment.userId,
+    getWorkflowId: () => environment.workflowId,
     getExecutionId: () => environment.executionId,
     getPhaseId: () => phaseId,
+    getNodeId: () => node.id,
+    getChaosConfig: () => environment.chaosConfig,
+    recordHealEvent: (event: HealEventMetadata) => {
+      environment.healEvents ??= {};
+      environment.healEvents[node.id] = event;
+    },
 
     log: logCollector,
   };
@@ -466,9 +605,6 @@ async function chargePhaseCredits(
   }
 
   try {
-    // Lock the phase row for this statement. If a stalled/retried worker races
-    // the same phase, the second statement observes the first charge and does
-    // not debit the user again.
     const rows = await prisma.$queryRaw<Array<{ success: boolean; credits: number | null }>>`
       WITH phase AS MATERIALIZED (
         SELECT "creditsConsumed"
@@ -519,48 +655,29 @@ async function chargePhaseCredits(
 }
 
 async function cleanupEnvironment(environment: Environment) {
-  const cleanupPromises: Promise<void>[] = [];
-
   try {
-    // Close all pages first
-    if (environment.browser) {
-      try {
-        const pages = await environment.browser.pages();
-        for (const page of pages) {
-          cleanupPromises.push(
-            page.close().catch((err: Error) =>
-              console.error('Cannot close page, reason:', err)
-            )
-          );
-        }
-      } catch (err) {
-        console.error('Error getting browser pages:', err);
-      }
+    if (environment.page && !environment.page.isClosed()) {
+      await environment.page.close().catch((err: unknown) =>
+        console.error('Cannot close page, reason:', err)
+      );
     }
 
-    // Wait for all pages to close
-    await Promise.allSettled(cleanupPromises);
-
-    // Then close/disconnect browser
-    if (environment.browser) {
-      if (process.env.BROWSER_MODE !== 'remote') {
-        // A local Chromium process must be closed even in production Compose.
-        await environment.browser.close().catch((err: Error) =>
-          console.error('Cannot close browser, reason:', err)
-        );
-      } else {
-        // Disconnect from brightdata in prod
-        await environment.browser.disconnect().catch((err: Error) =>
-          console.error('Cannot disconnect browser, reason:', err)
-        );
-      }
+    if (environment.context) {
+      await environment.context.close().catch((err: unknown) =>
+        console.error('Cannot close browser context, reason:', err)
+      );
     }
 
-    // Clear environment references
+    if (environment.browser && !environment.isRemoteBrowser) {
+      await environment.browser.close().catch((err: unknown) =>
+        console.error('Cannot close browser, reason:', err)
+      );
+    }
+
     environment.browser = undefined;
+    environment.context = undefined;
     environment.page = undefined;
     environment.phases = {};
-
   } catch (error) {
     console.error('Error during environment cleanup:', error);
   }

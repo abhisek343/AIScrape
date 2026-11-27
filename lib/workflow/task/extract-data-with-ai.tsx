@@ -18,13 +18,27 @@ export const ExtractDataWithAiTask = {
     {
       name: 'Credentials',
       type: TaskParamType.CREDENTIAL,
-      required: true,
+      required: false,
+      helperText: 'Optional Gemini/OpenAI/Anthropic/OpenRouter key (defaults to platform Gemini)',
     },
     {
       name: 'Prompt',
       type: TaskParamType.STRING,
       required: true,
       variant: 'textarea',
+    },
+    {
+      name: 'Output Schema',
+      type: TaskParamType.STRING,
+      required: false,
+      variant: 'textarea',
+      helperText: 'Optional JSON Schema for guaranteed structured JSON output',
+    },
+    {
+      name: 'Model Override',
+      type: TaskParamType.STRING,
+      required: false,
+      helperText: 'Optional model ID (e.g. gemini-2.5-flash, gpt-4.1-mini, claude-sonnet-4-5)',
     },
   ] as const,
   outputs: [

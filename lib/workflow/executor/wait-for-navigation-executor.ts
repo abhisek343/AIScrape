@@ -7,18 +7,13 @@ export async function WaitForNavigationExecutor(
 ): Promise<boolean> {
   try {
     const timeoutStr = environment.getInput('Timeout (ms)');
-    const timeout = Number(timeoutStr || 30000);
+    const timeout = Number(timeoutStr || 30_000);
     const page = requirePage(environment);
     if (!page) return false;
-    await page.waitForNavigation({ timeout });
+    await page.waitForLoadState('load', { timeout });
     environment.log.info('Navigation completed');
     return true;
   } catch (error: unknown) {
     return failExecutor(environment, error);
   }
 }
-
-
-
-
-

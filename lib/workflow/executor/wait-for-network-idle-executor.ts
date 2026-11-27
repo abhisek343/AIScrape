@@ -1,5 +1,6 @@
 import { ExecutionEnvironment } from '@/types/executor';
 import { WaitForNetworkIdleTask } from '@/lib/workflow/task/wait-for-network-idle';
+import { failExecutor, requirePage } from '@/lib/workflow/executor/executor-helpers';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 300_000;
@@ -15,20 +16,13 @@ export async function WaitForNetworkIdleExecutor(
       return false;
     }
 
-    const page = environment.getPage();
-    if (!page) {
-      environment.log.error('No page found');
-      return false;
-    }
+    const page = requirePage(environment);
+    if (!page) return false;
 
-    await page.waitForNetworkIdle({
-      idleTime: 500,
-      timeout: parsed,
-    });
+    await page.waitForLoadState('networkidle', { timeout: parsed });
     environment.log.info('Network is idle');
     return true;
   } catch (error: unknown) {
-    environment.log.error(error instanceof Error ? error.message : String(error));
-    return false;
+    return failExecutor(environment, error);
   }
 }

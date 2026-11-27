@@ -7,8 +7,10 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Card } from '@/components/ui/card';
 import CreateCredentialDialog from '@/app/(dashboard)/credentials/_components/create-credential-dialog';
 import DeleteCredentialDialog from '@/app/(dashboard)/credentials/_components/delete-credential-dialog';
+import ApiKeysSection from '@/app/(dashboard)/credentials/_components/api-keys-section';
 
 import { getCredentialsForUser } from '@/actions/credentials/get-credentials-for-user';
+import { listApiKeys } from '@/actions/api-keys/manage-api-keys';
 
 export default function CredentialsPage() {
   return (
@@ -31,9 +33,18 @@ export default function CredentialsPage() {
         <Suspense fallback={<Skeleton className="h-[300px] w-full" />}>
           <UserCredentials />
         </Suspense>
+
+        <Suspense fallback={<Skeleton className="h-[200px] w-full" />}>
+          <UserApiKeys />
+        </Suspense>
       </div>
     </div>
   );
+}
+
+async function UserApiKeys() {
+  const keys = await listApiKeys();
+  return <ApiKeysSection initialKeys={keys} />;
 }
 
 async function UserCredentials() {

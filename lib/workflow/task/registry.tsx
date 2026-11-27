@@ -33,6 +33,9 @@ import { DisplayDataTask } from '@/lib/workflow/task/display-data';
 import { StoreDataTask } from '@/lib/workflow/task/store-data';
 import { RetrieveDataTask } from '@/lib/workflow/task/retrieve-data';
 import { GenerateRandomNumberTask } from '@/lib/workflow/task/generate-random-number';
+import { PageToMarkdownTask } from '@/lib/workflow/task/page-to-markdown';
+import { A11ySnapshotTask } from '@/lib/workflow/task/a11y-snapshot';
+import { AiBrowserAgentTask } from '@/lib/workflow/task/ai-browser-agent';
 
 type Registry = {
   [K in TaskType]: WorkflowTask & { type: K };
@@ -71,4 +74,7 @@ export const TaskRegistry: Registry = {
   STORE_DATA: StoreDataTask,
   RETRIEVE_DATA: RetrieveDataTask,
   GENERATE_RANDOM_NUMBER: GenerateRandomNumberTask,
+  PAGE_TO_MARKDOWN: PageToMarkdownTask,
+  A11Y_SNAPSHOT: A11ySnapshotTask,
+  AI_BROWSER_AGENT: AiBrowserAgentTask,
 };

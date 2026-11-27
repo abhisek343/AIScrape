@@ -1,7 +1,7 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { ChevronLeftIcon, MoreVerticalIcon, PanelLeftOpenIcon } from 'lucide-react'; // Added PanelLeftOpenIcon
+import { ChevronLeftIcon, FlaskConicalIcon, MoreVerticalIcon, PanelLeftOpenIcon } from 'lucide-react'; // Added PanelLeftOpenIcon
 
 import { Button } from '@/components/ui/button';
 import {
@@ -16,9 +16,11 @@ import ExecuteBtn from '@/app/workflow/_components/topbar/execute-btn';
 import PublishBtn from '@/app/workflow/_components/topbar/publish-btn';
 import UnpublishBtn from '@/app/workflow/_components/topbar/unpublish-btn';
 import NavigationTabs from '@/app/workflow/_components/topbar/navigation-tabs';
+import McpConnectDialog from '@/app/workflow/_components/topbar/mcp-connect-dialog';
 
 interface Props {
   onAutoLayout?: () => void;
+  onOpenChaosLab?: () => void;
   title: string;
   subtitle?: string;
   workflowId: string;
@@ -35,6 +37,7 @@ export default function Topbar({
   isPublished = false,
   onToggleTaskMenuMobile,
   onAutoLayout,
+  onOpenChaosLab,
 }: Props) {
   const router = useRouter();
 
@@ -63,6 +66,26 @@ export default function Topbar({
       </div>
       <NavigationTabs workflowId={workflowId} />
       <div className="flex gap-1 flex-1 justify-end">
+        {/* Chaos Lab & MCP/API (desktop) */}
+        {onOpenChaosLab && (
+          <div className="hidden md:flex mr-1">
+            <TooltipWrapper content="Chaos Lab v2 resilience & fault injection">
+              <Button variant="outline" size="sm" className="gap-1.5" onClick={onOpenChaosLab}>
+                <FlaskConicalIcon size={15} className="stroke-cyan-500" />
+                Chaos Lab
+              </Button>
+            </TooltipWrapper>
+          </div>
+        )}
+        {hideButtons === false && (
+          <div className="hidden lg:flex mr-1">
+            <McpConnectDialog
+              workflowId={workflowId}
+              workflowName={subtitle || title}
+              isPublished={isPublished}
+            />
+          </div>
+        )}
         {/* Auto Layout button (desktop) */}
         {onAutoLayout && (
           <div className="hidden sm:flex mr-2">

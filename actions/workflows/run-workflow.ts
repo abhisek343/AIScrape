@@ -16,6 +16,7 @@ import {
   WorkflowStatus,
 } from '@/types/workflow';
 import { WorkflowExecution } from '@prisma/client';
+import type { ChaosFaultConfig } from '@/types/executor';
 
 interface RunWorkflowParams {
   workflowId: string;
@@ -23,6 +24,7 @@ interface RunWorkflowParams {
   inputs?: Record<string, any>;
   shouldRedirect?: boolean;
   currentFlowDefinition?: string; // New optional parameter for live definition
+  chaosFaultConfig?: ChaosFaultConfig;
 }
 
 export async function runWorkflow(params: RunWorkflowParams): Promise<WorkflowExecution> {
@@ -32,6 +34,7 @@ export async function runWorkflow(params: RunWorkflowParams): Promise<WorkflowEx
     inputs,
     shouldRedirect = true,
     currentFlowDefinition,
+    chaosFaultConfig,
   } = params;
   const { userId } = await auth();
 
@@ -121,6 +124,10 @@ export async function runWorkflow(params: RunWorkflowParams): Promise<WorkflowEx
       },
       // Store inputs if provided
       ...(inputs && { inputs: JSON.stringify(inputs) }),
+      ...(chaosFaultConfig &&
+        (chaosFaultConfig.injectSelectorDrift || chaosFaultConfig.injectLatencyMs) && {
+          chaosFaultConfig: JSON.stringify(chaosFaultConfig),
+        }),
     },
   });
 

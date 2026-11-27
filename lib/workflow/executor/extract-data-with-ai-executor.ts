@@ -1,14 +1,41 @@
-import prisma from '@/lib/prisma';
-import { symmetricDecrypt } from '@/lib/encryption';
+import { generateText, jsonSchema, Output } from 'ai';
+
+import { resolveUserAiModel } from '@/lib/ai/provider-factory';
 import { ExtractDataWithAiTask } from '@/lib/workflow/task/extract-data-with-ai';
 import { ExecutionEnvironment } from '@/types/executor';
-import { GoogleGenAI } from '@google/genai';
 
 const API_TIMEOUT = 60_000;
 const MAX_PROMPT_CHARS = 10_000;
 const MAX_CONTENT_CHARS = 500_000;
 const MAX_RESPONSE_CHARS = 100_000;
-const EXTRACTION_MODEL = process.env.GEMINI_EXTRACTION_MODEL || 'gemini-3.8-flash';
+
+function extractJsonText(raw: string): string | null {
+  const trimmed = raw.trim();
+  try {
+    JSON.parse(trimmed);
+    return trimmed;
+  } catch {
+    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced?.[1]) {
+      try {
+        JSON.parse(fenced[1].trim());
+        return fenced[1].trim();
+      } catch {
+        // continue
+      }
+    }
+    const candidate = trimmed.match(/\[[\s\S]*\]|\{[\s\S]*\}/);
+    if (candidate?.[0]) {
+      try {
+        JSON.parse(candidate[0]);
+        return candidate[0];
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
 
 export async function ExtractDataWithAiExecutor(
   environment: ExecutionEnvironment<typeof ExtractDataWithAiTask>
@@ -17,11 +44,9 @@ export async function ExtractDataWithAiExecutor(
     const credentialsInput = environment.getInput('Credentials');
     const prompt = environment.getInput('Prompt');
     const content = environment.getInput('Content');
+    const outputSchemaRaw = environment.getInput('Output Schema');
+    const modelOverride = environment.getInput('Model Override');
 
-    if (!credentialsInput) {
-      environment.log.error('input->credentials not defined');
-      return false;
-    }
     if (typeof prompt !== 'string' || !prompt.trim()) {
       environment.log.error('Prompt must be a non-empty string');
       return false;
@@ -39,36 +64,31 @@ export async function ExtractDataWithAiExecutor(
       return false;
     }
 
-    const userId = environment.getUserId();
-    if (!userId) {
-      environment.log.error('Missing user context');
-      return false;
+    let parsedOutputSchema: Record<string, unknown> | null = null;
+    if (outputSchemaRaw && outputSchemaRaw.trim()) {
+      try {
+        const parsed = JSON.parse(outputSchemaRaw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          environment.log.error('Output Schema must be a valid JSON Schema object');
+          return false;
+        }
+        parsedOutputSchema = parsed as Record<string, unknown>;
+      } catch {
+        environment.log.error('Output Schema is not valid JSON');
+        return false;
+      }
     }
 
-    const credential = await prisma.credential.findFirst({
-      where: { id: credentialsInput, userId },
+    const resolved = await resolveUserAiModel({
+      userId: environment.getUserId(),
+      credentialId: credentialsInput,
+      modelOverride,
+      allowPlatformFallback: true,
     });
-    if (!credential) {
-      environment.log.error('Gemini API key credential not found');
-      return false;
-    }
 
-    let geminiApiKey: string;
-    try {
-      geminiApiKey = symmetricDecrypt(credential.value);
-    } catch {
-      environment.log.error('Failed to decrypt Gemini API key credential');
-      return false;
-    }
-    if (!geminiApiKey.trim()) {
-      environment.log.error('Gemini API key credential is empty');
-      return false;
-    }
-
-    const client = new GoogleGenAI({ apiKey: geminiApiKey });
-    const contents = [
-      'Extract data only from the supplied content according to the user request.',
-      'Return valid JSON only. If nothing matches, return an empty JSON array.',
+    const userMessage = [
+      'Extract data strictly from the supplied content according to the extraction request.',
+      'Return valid JSON only. If nothing matches, return an empty JSON array or empty fields matching the schema.',
       '',
       'CONTENT:',
       content,
@@ -77,45 +97,74 @@ export async function ExtractDataWithAiExecutor(
       prompt,
     ].join('\n');
 
-    environment.log.info(`Sending extraction request to ${EXTRACTION_MODEL}`);
+    environment.log.info(
+      `Sending extraction request via ${resolved.provider}/${resolved.modelId}${parsedOutputSchema ? ' (structured schema)' : ''}`
+    );
 
-    const response = await Promise.race([
-      client.models.generateContent({
-        model: EXTRACTION_MODEL,
-        contents,
-        config: {
-          responseMimeType: 'application/json',
-          maxOutputTokens: 4096,
-        },
-      }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Gemini API request timeout')), API_TIMEOUT)
-      ),
-    ]);
-
-    const text = response.text || '';
-    if (!text) {
-      environment.log.error('Empty response from Gemini AI');
-      return false;
-    }
-    if (text.length > MAX_RESPONSE_CHARS) {
-      environment.log.error('Response from Gemini AI exceeds maximum length');
-      return false;
-    }
+    const abortController = new AbortController();
+    const timer = setTimeout(() => abortController.abort(), API_TIMEOUT);
 
     try {
-      JSON.parse(text);
-    } catch {
-      environment.log.error('Gemini response was not valid JSON');
-      return false;
-    }
+      if (parsedOutputSchema) {
+        const result = await generateText({
+          model: resolved.model,
+          prompt: userMessage,
+          maxOutputTokens: 4096,
+          abortSignal: abortController.signal,
+          output: Output.object({
+            schema: jsonSchema(parsedOutputSchema),
+          }),
+        });
 
-    environment.setOutput('Extracted data', text);
-    environment.log.info('Data extracted successfully with Gemini AI');
-    return true;
+        const serialized = JSON.stringify(result.output);
+        if (!serialized || serialized.length > MAX_RESPONSE_CHARS) {
+          environment.log.error('Structured AI response was empty or exceeded maximum length');
+          return false;
+        }
+
+        if (result.usage) {
+          environment.log.info(
+            `Token usage: input=${result.usage.inputTokens ?? 0}, output=${result.usage.outputTokens ?? 0}`
+          );
+        }
+
+        environment.setOutput('Extracted data', serialized);
+        environment.log.info('Structured data extracted successfully');
+        return true;
+      }
+
+      const result = await generateText({
+        model: resolved.model,
+        prompt: userMessage,
+        maxOutputTokens: 4096,
+        abortSignal: abortController.signal,
+      });
+
+      const validJson = extractJsonText(result.text || '');
+      if (!validJson) {
+        environment.log.error('AI response was not valid JSON');
+        return false;
+      }
+      if (validJson.length > MAX_RESPONSE_CHARS) {
+        environment.log.error('Response from AI exceeds maximum length');
+        return false;
+      }
+
+      if (result.usage) {
+        environment.log.info(
+          `Token usage: input=${result.usage.inputTokens ?? 0}, output=${result.usage.outputTokens ?? 0}`
+        );
+      }
+
+      environment.setOutput('Extracted data', validJson);
+      environment.log.info(`Data extracted successfully via ${resolved.provider}/${resolved.modelId}`);
+      return true;
+    } finally {
+      clearTimeout(timer);
+    }
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
-    environment.log.error(`Gemini API request failed: ${message}`);
+    environment.log.error(`AI extraction failed: ${message}`);
     return false;
   }
 }

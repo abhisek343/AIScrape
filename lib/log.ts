@@ -1,6 +1,6 @@
 import { Log, LogCollector, LogFunction, LogLevel, LogLevels } from '@/types/log';
 
-export function createLogCollector(): LogCollector {
+export function createLogCollector(onLog?: (log: Log) => void): LogCollector {
   const logs: Log[] = [];
 
   const getAll = () => logs;
@@ -9,7 +9,9 @@ export function createLogCollector(): LogCollector {
   LogLevels.forEach(
     (level) =>
       (logFunctions[level] = (message: string) => {
-        logs.push({ message, level, timestamp: new Date() });
+        const entry: Log = { message, level, timestamp: new Date() };
+        logs.push(entry);
+        onLog?.(entry);
       })
   );
 
