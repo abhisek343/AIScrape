@@ -55,6 +55,25 @@ async function handleMcpRequest(request: Request): Promise<Response> {
             required: ['executionId'],
           },
         },
+        {
+          name: 'aiscrape_recent_vendor_changes',
+          description:
+            'Query recent noise-filtered vendor pricing, API breaking-change, legal ToS, and SOC2 subprocessor changes from Vendor Change Radar.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              severity: {
+                type: 'string',
+                description: 'Optional filter: CRITICAL, HIGH, MEDIUM, or LOW',
+              },
+              limit: {
+                type: 'string',
+                description: 'Max items to return (default 10, max 30)',
+              },
+            },
+            required: [],
+          },
+        },
         ...workflowSpecs.map((spec) => ({
           name: spec.toolName,
           description: spec.description,
@@ -122,6 +141,63 @@ async function handleMcpRequest(request: Request): Promise<Response> {
       }
       return {
         content: [{ type: 'text', text: JSON.stringify(formatApiExecution(exec), null, 2) }],
+      };
+    }
+
+    if (toolName === 'aiscrape_recent_vendor_changes') {
+      const severityFilter =
+        typeof args.severity === 'string' && args.severity.trim()
+          ? args.severity.trim().toUpperCase()
+          : undefined;
+      const limitNum = Math.min(30, Math.max(1, Number(args.limit || 10) || 10));
+
+      const changes = await prisma.vendorChangeEvent.findMany({
+        where: {
+          userId,
+          isNoise: false,
+          ...(severityFilter ? { severity: severityFilter } : {}),
+        },
+        orderBy: { detectedAt: 'desc' },
+        take: limitNum,
+        include: {
+          monitor: { select: { vendor: true, name: true, url: true } },
+        },
+      });
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              changes.map(
+                (c: {
+                  id: string;
+                  severity: string;
+                  category: string;
+                  headline: string;
+                  summary: string;
+                  recommendedAction: string | null;
+                  detectedAt: Date;
+                  reviewedAt: Date | null;
+                  monitor: { vendor: string; name: string; url: string };
+                }) => ({
+                id: c.id,
+                vendor: c.monitor.vendor,
+                monitor: c.monitor.name,
+                url: c.monitor.url,
+                severity: c.severity,
+                category: c.category,
+                headline: c.headline,
+                summary: c.summary,
+                recommendedAction: c.recommendedAction,
+                detectedAt: c.detectedAt,
+                reviewedAt: c.reviewedAt,
+              })),
+              null,
+              2,
+            ),
+          },
+        ],
       };
     }
 

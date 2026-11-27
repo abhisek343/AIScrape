@@ -216,3 +216,72 @@ model WorkflowVersion {
   @@unique([workflowId, version])
   @@index([workflowId, createdAt])
 }
+
+model VendorMonitor {
+  id            String    @id @default(cuid())
+  userId        String
+  name          String
+  vendor        String
+  url           String
+  category      String    @default("PRICING") // PRICING | CHANGELOG | LEGAL_TOS | SUBPROCESSOR | DOCS
+  cadence       String    @default("DAILY")   // HOURLY | DAILY | WEEKLY
+  minSeverity   String    @default("MEDIUM")  // CRITICAL | HIGH | MEDIUM | LOW
+  webhookUrl    String?
+  status        String    @default("ACTIVE")  // ACTIVE | PAUSED
+  lastCheckedAt DateTime?
+  lastChangedAt DateTime?
+  lastStatus    String?   // BASELINE | UNCHANGED | CHANGED | ERROR
+  lastError     String?
+  lastHash      String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  snapshots VendorSnapshot[]
+  changes   VendorChangeEvent[]
+
+  @@unique([userId, url])
+  @@index([userId, status])
+}
+
+model VendorSnapshot {
+  id          String   @id @default(cuid())
+  monitorId   String
+  userId      String
+  contentHash String
+  markdown    String
+  screenshot  String?
+  httpStatus  Int?
+  capturedAt  DateTime @default(now())
+
+  monitor VendorMonitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+
+  @@index([monitorId, capturedAt])
+  @@index([userId, capturedAt])
+}
+
+model VendorChangeEvent {
+  id                 String    @id @default(cuid())
+  monitorId          String
+  userId             String
+  previousSnapshotId String?
+  currentSnapshotId  String
+  isNoise            Boolean   @default(false)
+  severity           String    // CRITICAL | HIGH | MEDIUM | LOW | NOISE
+  category           String    // BREAKING_API | PRICING | LEGAL_TOS | SUBPROCESSOR | FEATURE | OTHER
+  headline           String
+  summary            String    // JSON string[] of impact bullets
+  recommendedAction  String?
+  diffExcerpt        String
+  beforeQuote        String?
+  afterQuote         String?
+  reviewedAt         DateTime?
+  reviewedBy         String?
+  webhookDelivered   Boolean   @default(false)
+  detectedAt         DateTime  @default(now())
+
+  monitor VendorMonitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+
+  @@index([userId, detectedAt])
+  @@index([monitorId, detectedAt])
+  @@index([userId, isNoise, severity])
+}

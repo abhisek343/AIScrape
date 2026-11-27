@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { CoinsIcon, HomeIcon, Layers2Icon, MenuIcon, ShieldCheckIcon } from 'lucide-react';
+import { CoinsIcon, HomeIcon, Layers2Icon, MenuIcon, RadarIcon, ShieldCheckIcon } from 'lucide-react';
 
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
@@ -15,6 +15,11 @@ const routes = [
     href: 'home',
     label: 'Home',
     icon: HomeIcon,
+  },
+  {
+    href: 'radar',
+    label: 'Vendor Radar',
+    icon: RadarIcon,
   },
   {
     href: 'workflows',
